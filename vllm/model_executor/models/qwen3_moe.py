@@ -61,7 +61,14 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.specialized_decode import (
+    DecodeExecutor,
+    DecodeProvider,
+    attach_executor,
+    resolve_decode_provider,
+)
 from vllm.sequence import IntermediateTensors
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from .interfaces import (
     EagleModelMixin,
@@ -445,6 +452,7 @@ class Qwen3MoeModel(nn.Module, EagleModelMixin):
     ):
         super().__init__()
 
+        self.specialized_decode_executor: DecodeExecutor | None = None
         config = vllm_config.model_config.hf_text_config
         quant_config = vllm_config.quant_config
         parallel_config = vllm_config.parallel_config
@@ -503,10 +511,20 @@ class Qwen3MoeModel(nn.Module, EagleModelMixin):
         aux_hidden_states = self._maybe_add_hidden_state(
             [], self.start_layer, hidden_states, residual
         )
+        executor = self.specialized_decode_executor
+        step = (
+            executor.plan(positions, intermediate_tensors)
+            if executor is not None
+            else None
+        )
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
         ):
+            if step is not None:
+                replacement = step.layer(layer_idx)
+                if replacement is not None:
+                    layer = replacement
             hidden_states, residual = layer(positions, hidden_states, residual)
             self._maybe_add_hidden_state(
                 aux_hidden_states, layer_idx + 1, hidden_states, residual
@@ -538,6 +556,21 @@ class Qwen3MoeModel(nn.Module, EagleModelMixin):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
+class Qwen3MoeDecodeState(DefaultModelState):
+    def __init__(self, vllm_config, model, encoder_cache, device):
+        super().__init__(vllm_config, model, encoder_cache, device)
+        self.executor = model.decode_provider.build(model, vllm_config)
+        attach_executor(model.model, self.executor)
+
+    def initialize_kv_cache(self, kv_cache_config, block_tables):
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        self.executor.bind_caches()
+
+    def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
+        super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+        self.executor.after_step()
+
+
 class Qwen3MoeForCausalLM(
     nn.Module,
     SupportsPP,
@@ -562,9 +595,27 @@ class Qwen3MoeForCausalLM(
     }
 
     fall_back_to_pt_during_load = False
+    decode_provider: DecodeProvider | None = None
+
+    def get_model_state_cls(self) -> type[DefaultModelState]:
+        if self.decode_provider is not None:
+            return Qwen3MoeDecodeState
+        return DefaultModelState
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        # Do not claim a parent model's switch for nested or draft backbones.
+        if (
+            not prefix
+            and vllm_config.model_config.architecture == "Qwen3MoeForCausalLM"
+        ):
+            self.decode_provider = resolve_decode_provider(vllm_config)
+            if (
+                self.decode_provider is not None
+                and vllm_config.parallel_config.pipeline_parallel_size != 1
+            ):
+                # Non-last stages can postprocess a previous step's outputs.
+                raise ValueError("Qwen3 MoE specialized decode requires PP=1")
         config = vllm_config.model_config.hf_text_config
         quant_config = vllm_config.quant_config
         self.config = config
